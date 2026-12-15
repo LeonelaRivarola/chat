@@ -1,0 +1,5 @@
+.env
+storage/media/*
+storage/logs/*
+!storage/media/.gitkeep
+!storage/logs/.gitkeep

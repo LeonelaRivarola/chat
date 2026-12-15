@@ -1,0 +1,15 @@
+# Si el vhost tiene AllowOverride All, este archivo alcanza. Si no, copiar estas reglas al vhost (ver docs/INSTALACION.md).
+Options -Indexes
+
+<IfModule mod_rewrite.c>
+  RewriteEngine On
+  RewriteRule ^api/(.*)$ api.php?r=$1 [QSA,L]
+</IfModule>
+
+# Nunca servir archivos ocultos ni de respaldo
+<FilesMatch "^\.|\.(env|sql|log|bak|md)$">
+  Require all denied
+</FilesMatch>
+<Files ".htaccess">
+  Require all denied
+</Files>
