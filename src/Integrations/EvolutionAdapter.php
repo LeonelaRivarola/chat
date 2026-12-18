@@ -146,13 +146,35 @@ final class EvolutionAdapter
         return $out;
     }
 
-    public function sendText(string $number, string $text, ?array $quoted = null): array
+    /** $delayMs: Evolution muestra "escribiendo..." ese tiempo antes de enviar (modo humano de la IA). */
+    public function sendText(string $number, string $text, ?array $quoted = null, int $delayMs = 0): array
     {
         $body = ['number' => $number, 'text' => $text];
         if ($quoted) {
             $body['quoted'] = $quoted; // {key:{id}, message:{conversation}}
         }
-        return $this->request('POST', '/message/sendText/' . rawurlencode($this->instance), $body)['json'] ?? [];
+        if ($delayMs > 0) {
+            $body['delay'] = min($delayMs, 20000);
+        }
+        return $this->request('POST', '/message/sendText/' . rawurlencode($this->instance), $body, $delayMs > 0 ? $this->timeout + (int) ceil($delayMs / 1000) : null)['json'] ?? [];
+    }
+
+    /** Presencia general de la cuenta: "available" (en linea) o "unavailable". */
+    public function setPresence(string $presence): void
+    {
+        $this->request('POST', '/instance/setPresence/' . rawurlencode($this->instance), ['presence' => $presence], 10);
+    }
+
+    /** Marca como leidos (tildes azules) mensajes recibidos. */
+    public function markRead(string $number, array $waIds): void
+    {
+        if (!$waIds) {
+            return;
+        }
+        $jid = $number . '@s.whatsapp.net';
+        $this->request('POST', '/chat/markMessageAsRead/' . rawurlencode($this->instance), [
+            'readMessages' => array_map(static fn ($id) => ['remoteJid' => $jid, 'fromMe' => false, 'id' => (string) $id], array_values($waIds)),
+        ], 10);
     }
 
     /** $mediatype: image|video|document. $base64: contenido en base64 (sin prefijo data:). */
@@ -180,10 +202,13 @@ final class EvolutionAdapter
     }
 
     /** Descarga el archivo de un mensaje recibido. @return array{base64:string, mimetype:?string, fileName:?string} */
-    public function getMediaBase64(string $waMessageId): array
+    public function getMediaBase64(string $waMessageId, ?array $raw = null): array
     {
+        // Con el mensaje completo (key + message) Evolution no necesita buscarlo en su base de datos:
+        // asi funciona aunque Evolution no guarde los mensajes (DATABASE_SAVE_DATA_NEW_MESSAGE=false).
+        $msg = ($raw && is_array($raw['message'] ?? null) && $raw['message']) ? $raw : ['key' => ['id' => $waMessageId]];
         $r = $this->request('POST', '/chat/getBase64FromMediaMessage/' . rawurlencode($this->instance), [
-            'message' => ['key' => ['id' => $waMessageId]],
+            'message' => $msg,
             'convertToMp4' => false,
         ], 120);
         $j = $r['json'] ?? [];

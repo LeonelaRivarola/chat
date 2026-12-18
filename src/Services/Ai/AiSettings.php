@@ -20,6 +20,8 @@ final class AiSettings
         'ai_dept_sales' => '',
         'ai_outage_group' => '',
         'ai_hours' => '',
+        'ai_human' => '1',
+        'ai_human_typos' => '1',
     ];
     private const REASONING = ['low', 'medium', 'high'];
 
@@ -98,6 +100,11 @@ final class AiSettings
                 throw new ApiException('Grupo invalido.');
             }
             $new['ai_outage_group'] = $g;
+        }
+        foreach (['human', 'human_typos'] as $k) {
+            if (array_key_exists($k, $in)) {
+                $new['ai_' . $k] = !empty($in[$k]) && $in[$k] !== '0' ? '1' : '0';
+            }
         }
         if (array_key_exists('hours', $in) && is_array($in['hours'])) {
             $new['ai_hours'] = BusinessHours::toJson(BusinessHours::normalize($in['hours']));

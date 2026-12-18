@@ -60,12 +60,13 @@ final class ConversationContext implements AiContext
         $svc = $this->customers ?? new CustomerService();
         try {
             $contact = $svc->linkedCustomer($this->convId);
-            $p = $svc->gr()->profile((string) $contact['customer_doc'], false, true);
-            $ids = [];
+            $doc = (string) $contact['customer_doc'];
+            $p = $svc->gr()->profile($doc, false, true);
+            $ids = [];   // contratos con conexion ("310625", o "2:310625" si es de otra empresa)
             foreach ($p['contratos'] as $k) {
-                if ($k['conexiones']) { $ids[] = (string) $k['id']; }
+                if ($k['conexiones']) { $ids[] = (string) ($k['key'] ?? $k['id']); }
             }
-            $ids = $ids ?: array_map(static fn ($k) => (string) $k['id'], $p['contratos']);
+            $ids = $ids ?: array_map(static fn ($k) => (string) ($k['key'] ?? $k['id']), $p['contratos']);
             if ($contratoId === '' && count($ids) > 1) {
                 return ['error' => 'El cliente tiene varios contratos (' . implode(', ', $ids) . '): pregunta en que domicilio es el problema e indica contrato_id.'];
             }
@@ -74,15 +75,15 @@ final class ConversationContext implements AiContext
                 return ['error' => 'Contrato invalido.'];
             }
             // Si el contrato ya tiene una orden Pendiente o Confirmada (de cualquier fecha), no se crea otra.
-            if ($open = $svc->openOrdersForRef((string) $contact['customer_ref'], $contrato)) {
+            if ($open = $svc->openOrders($doc, $contrato)) {
                 return ['existing' => true, 'order_id' => $open[0]['id'], 'estado' => $open[0]['estado_label'], 'creado' => $open[0]['creado']];
             }
-            $r = $svc->gr()->createServiceOrder((string) $contact['customer_ref'], $contrato, $observaciones);
+            $r = $svc->gr()->createServiceOrder($doc, $contrato, $observaciones);
         } catch (\Throwable $e) {
             return ['error' => mb_substr($e->getMessage(), 0, 200)];
         }
         Db::exec("INSERT INTO internal_notes (conversation_id, operator_id, kind, body) VALUES (?, NULL, 'system', ?)",
-            [$this->convId, 'La IA creo la orden de servicio #' . $r['order_id'] . ' (contrato ' . $contrato . '): ' . mb_substr($observaciones, 0, 300)
+            [$this->convId, 'La IA creo la orden de servicio #' . $r['order_id'] . ' (contrato ' . $contrato . ($svc->gr()->isMulti() ? ', ' . $r['empresa'] : '') . '): ' . mb_substr($observaciones, 0, 300)
                 . ($evidence !== '' ? " · Motivo (estado de la conexion al crearla): " . mb_substr(ltrim($evidence, '- '), 0, 700) : '')]);
         return ['order_id' => (string) $r['order_id']];
     }

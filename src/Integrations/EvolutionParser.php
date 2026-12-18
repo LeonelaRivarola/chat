@@ -89,6 +89,10 @@ final class EvolutionParser
             }
 
             $content = self::content(is_array($it['message'] ?? null) ? $it['message'] : []);
+            if (!empty($content['ignore'])) {
+                continue;   // reacciones, borrados, votos de encuestas, datos internos de WhatsApp: no son mensajes para mostrar
+            }
+            unset($content['ignore']);
             $ts = $it['messageTimestamp'] ?? 0;
             if (is_array($ts)) { // Long serializado {low, high}
                 $ts = $ts['low'] ?? 0;
@@ -106,6 +110,8 @@ final class EvolutionParser
                 'from_me' => (bool) ($key['fromMe'] ?? false),
                 'push_name' => isset($it['pushName']) && is_string($it['pushName']) ? trim($it['pushName']) : null,
                 'ts' => $ts,
+                // Mensaje completo de WhatsApp (solo con archivo): Evolution descarga el archivo con esto, sin buscarlo en su base.
+                'raw' => !empty($content['has_media']) ? ['key' => $key, 'message' => $it['message']] : null,
             ] + $content;
         }
         return $out;
@@ -125,6 +131,11 @@ final class EvolutionParser
             if ($waId === '' || !str_ends_with($jid, '@g.us')) {
                 continue;
             }
+            $gc = self::content(is_array($it['message'] ?? null) ? $it['message'] : []);
+            if (!empty($gc['ignore'])) {
+                continue;
+            }
+            unset($gc['ignore']);
             $ts = $it['messageTimestamp'] ?? 0;
             if (is_array($ts)) {
                 $ts = $ts['low'] ?? 0;
@@ -139,7 +150,7 @@ final class EvolutionParser
                 'from_me' => (bool) ($key['fromMe'] ?? false),
                 'push_name' => isset($it['pushName']) && is_string($it['pushName']) ? trim($it['pushName']) : null,
                 'ts' => $ts,
-            ] + self::content(is_array($it['message'] ?? null) ? $it['message'] : []);
+            ] + $gc;
         }
         return $out;
     }
@@ -234,7 +245,73 @@ final class EvolutionParser
             }
         }
 
-        $first = $msg ? (string) array_key_first($msg) : 'vacio';
+        // Video circular (mensaje de video "redondo")
+        if (isset($msg['ptvMessage']) && is_array($msg['ptvMessage'])) {
+            $n = $msg['ptvMessage'];
+            return ['type' => 'video', 'body' => null, 'has_media' => true, 'mimetype' => is_string($n['mimetype'] ?? null) ? $n['mimetype'] : 'video/mp4', 'file_name' => null] + $r;
+        }
+        // Ubicacion
+        foreach (['locationMessage', 'liveLocationMessage'] as $k) {
+            if (isset($msg[$k]) && is_array($msg[$k])) {
+                $n = $msg[$k];
+                $lat = $n['degreesLatitude'] ?? null;
+                $lng = $n['degreesLongitude'] ?? null;
+                $where = trim(implode(' - ', array_filter([(string) ($n['name'] ?? ''), (string) ($n['address'] ?? '')])));
+                return ['type' => 'text', 'body' => '📍 ' . ($k === 'liveLocationMessage' ? 'Ubicacion en tiempo real' : 'Ubicacion') . ($where !== '' ? ': ' . $where : '')
+                    . (is_numeric($lat) && is_numeric($lng) ? "\nhttps://maps.google.com/?q=" . round((float) $lat, 6) . ',' . round((float) $lng, 6) : '')] + self::quote($n) + $r;
+            }
+        }
+        // Contacto(s) compartido(s)
+        if (isset($msg['contactMessage']) || isset($msg['contactsArrayMessage'])) {
+            $list = isset($msg['contactMessage']) ? [$msg['contactMessage']] : (array) ($msg['contactsArrayMessage']['contacts'] ?? []);
+            $lines = [];
+            foreach ($list as $c) {
+                if (!is_array($c)) { continue; }
+                preg_match_all('/^TEL[^:\r\n]*:([^\r\n]+)/mi', (string) ($c['vcard'] ?? ''), $tm);
+                $lines[] = trim((string) ($c['displayName'] ?? 'Contacto')) . ($tm[1] ? ': ' . implode(', ', array_map('trim', $tm[1])) : '');
+            }
+            return ['type' => 'text', 'body' => '👤 Contacto' . (count($lines) > 1 ? 's' : '') . ' compartido' . (count($lines) > 1 ? 's' : '') . ":\n" . implode("\n", $lines)] + $r;
+        }
+        // Respuestas a botones, listas y plantillas
+        foreach (['buttonsResponseMessage' => 'selectedDisplayText', 'templateButtonReplyMessage' => 'selectedDisplayText'] as $k => $f) {
+            if (isset($msg[$k][$f]) && is_string($msg[$k][$f])) {
+                return ['type' => 'text', 'body' => $msg[$k][$f]] + self::quote($msg[$k]) + $r;
+            }
+        }
+        if (isset($msg['listResponseMessage']) && is_array($msg['listResponseMessage'])) {
+            $n = $msg['listResponseMessage'];
+            return ['type' => 'text', 'body' => (string) ($n['title'] ?? $n['singleSelectReply']['selectedRowId'] ?? '')] + self::quote($n) + $r;
+        }
+        if (isset($msg['interactiveResponseMessage']['body']['text'])) {
+            return ['type' => 'text', 'body' => (string) $msg['interactiveResponseMessage']['body']['text']] + $r;
+        }
+        // Encuesta
+        foreach (['pollCreationMessage', 'pollCreationMessageV2', 'pollCreationMessageV3'] as $k) {
+            if (isset($msg[$k]) && is_array($msg[$k])) {
+                $opts = array_filter(array_map(static fn ($o) => is_array($o) ? (string) ($o['optionName'] ?? '') : '', (array) ($msg[$k]['options'] ?? [])));
+                return ['type' => 'text', 'body' => '📊 Encuesta: ' . (string) ($msg[$k]['name'] ?? '') . ($opts ? "\n- " . implode("\n- ", $opts) : '')] + $r;
+            }
+        }
+        if (isset($msg['eventMessage']) && is_array($msg['eventMessage'])) {
+            return ['type' => 'text', 'body' => '📅 Evento: ' . (string) ($msg['eventMessage']['name'] ?? '')] + $r;
+        }
+        // Mensaje editado (llega como protocolMessage con el texto nuevo)
+        if (isset($msg['protocolMessage']['editedMessage']) && is_array($msg['protocolMessage']['editedMessage'])) {
+            $e = self::content($msg['protocolMessage']['editedMessage']);
+            if (empty($e['ignore']) && $e['type'] === 'text') {
+                $e['body'] = '✏️ (mensaje editado) ' . $e['body'];
+                return $e;
+            }
+        }
+        // No son mensajes para mostrar: reacciones, borrados y otros avisos internos, votos de encuestas,
+        // y los datos tecnicos que WhatsApp manda solos (messageContextInfo, senderKeyDistributionMessage).
+        $ignore = ['reactionMessage', 'encReactionMessage', 'protocolMessage', 'pollUpdateMessage', 'pollUpdateMessageV2', 'keepInChatMessage',
+            'pinInChatMessage', 'albumMessage', 'messageContextInfo', 'senderKeyDistributionMessage', 'deviceSentMessage', 'callLogMesssage', 'bcallMessage', 'secretEncryptedMessage'];
+        $rest = array_diff(array_keys($msg), $ignore);
+        if (!$rest) {
+            return ['ignore' => true] + $r;
+        }
+        $first = (string) reset($rest);
         return ['type' => 'other', 'body' => '[Mensaje no soportado: ' . $first . ']'] + $r;
     }
 

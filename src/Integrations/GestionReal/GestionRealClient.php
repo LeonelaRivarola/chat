@@ -28,22 +28,74 @@ final class GestionRealClient
     ) {
     }
 
-    public static function isConfigured(): bool
+    /**
+     * Varias empresas (bases de Gestion Real): la 1 usa GR_CUIT, GR_SECRET...; la 2 usa GR2_CUIT, GR2_SECRET...
+     * La URL, el timeout y los datos de las ordenes se heredan de la 1 si la otra no los define.
+     */
+    public static function env(int $base, string $name, ?string $default = null): ?string
     {
-        return (string) Config::get('GR_CUIT') !== '' && (string) Config::get('GR_SECRET') !== '';
+        if ($base > 1) {
+            $v = Config::get('GR' . $base . '_' . $name);
+            if ($v !== null && $v !== '') {
+                return (string) $v;
+            }
+            if (in_array($name, ['CUIT', 'SECRET', 'OS_GRUPO_ID', 'NAME'], true)) {
+                return $default;   // propios de cada empresa: no se heredan
+            }
+        }
+        $v = Config::get('GR_' . $name);
+        return $v !== null && $v !== '' ? (string) $v : $default;
     }
 
-    public static function fromConfig(): self
+    public static function isConfigured(int $base = 1): bool
     {
-        if (!self::isConfigured()) {
-            throw new GestionRealException('Gestion Real no configurado (GR_CUIT y GR_SECRET en .env).');
+        return (string) self::env($base, 'CUIT', '') !== '' && (string) self::env($base, 'SECRET', '') !== '';
+    }
+
+    public static function fromConfig(int $base = 1): self
+    {
+        if (!self::isConfigured($base)) {
+            throw new GestionRealException('Gestion Real no configurado (' . ($base > 1 ? 'GR' . $base . '_' : 'GR_') . 'CUIT y ' . ($base > 1 ? 'GR' . $base . '_' : 'GR_') . 'SECRET en .env).');
         }
         return new self(
-            (string) Config::get('GR_CUIT'),
-            (string) Config::get('GR_SECRET'),
-            (string) Config::get('GR_URL', ''),
-            max(3, (int) Config::get('GR_TIMEOUT', '20')),
+            (string) self::env($base, 'CUIT'),
+            (string) self::env($base, 'SECRET'),
+            (string) self::env($base, 'URL', ''),
+            max(3, (int) self::env($base, 'TIMEOUT', '20')),
         );
+    }
+
+    /**
+     * Llamadas en paralelo a VARIAS empresas (clientes distintos) en una sola espera.
+     * @param array<string, array{0: self, 1: string, 2?: array}> $calls
+     * @return array<string, array|GestionRealException>
+     */
+    public static function parallel(array $calls): array
+    {
+        if (!$calls) {
+            return [];
+        }
+        $mh = curl_multi_init();
+        $hs = [];
+        foreach ($calls as $key => $spec) {
+            $ch = $spec[0]->handle($spec[1], $spec[2] ?? []);
+            curl_multi_add_handle($mh, $ch);
+            $hs[$key] = [$spec[0], $ch];
+        }
+        do {
+            $st = curl_multi_exec($mh, $running);
+            if ($running) {
+                curl_multi_select($mh, 1.0);
+            }
+        } while ($running && $st === CURLM_OK);
+        $out = [];
+        foreach ($hs as $key => [$client, $ch]) {
+            $out[$key] = $client->interpret($ch, curl_errno($ch) ? false : curl_multi_getcontent($ch), curl_error($ch));
+            curl_multi_remove_handle($mh, $ch);
+            curl_close($ch);
+        }
+        curl_multi_close($mh);
+        return $out;
     }
 
     public static function normalizeDoc(string $doc): string

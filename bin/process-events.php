@@ -23,6 +23,16 @@ if ($n > 0) {
     echo gmdate('c') . " reintentados: $n\n";
 }
 
+// Vigilante de WhatsApp: si la conexion se cae o queda trabada, la reinicia y reenvia lo que fallo (ver WhatsAppGuard).
+try {
+    $g = \Chat\Services\WhatsAppGuard::run();
+    if ($g['action'] !== 'ok' || $g['resent'] > 0) {
+        echo gmdate('c') . ' whatsapp: ' . $g['state'] . ' / ' . $g['action'] . ($g['resent'] ? ' / reenviados ' . $g['resent'] : '') . "\n";
+    }
+} catch (\Throwable $e) {
+    \Chat\Core\Log::error('whatsapp', 'vigilante: ' . $e->getMessage());
+}
+
 // Atenciones sin mensajes desde hace EPISODE_IDLE_HOURS: se dan por terminadas (solo para reportes).
 \Chat\Services\Episodes::closeIdle();
 

@@ -20,23 +20,57 @@ use Chat\Integrations\GestionReal\GestionRealException;
 final class GestionRealAdapter implements CustomerProvider
 {
     private ?GestionRealClient $client;
+    private int $base;
 
-    public function __construct(?GestionRealClient $client = null)
+    /** $base: empresa (1 = GR_*, 2 = GR2_*). Ver GestionRealMulti para consultar todas juntas. */
+    public function __construct(?GestionRealClient $client = null, int $base = 1)
     {
         $this->client = $client;
+        $this->base = max(1, $base);
     }
 
     public function key(): string { return 'gestion_real'; }
     public function label(): string { return 'Gestion Real'; }
 
+    public function base(): int
+    {
+        return $this->base;
+    }
+
+    /** Nombre de la empresa (GR_NAME, GR2_NAME). */
+    public function name(): string
+    {
+        return (string) GestionRealClient::env($this->base, 'NAME', $this->base === 1 ? 'Gestion Real' : 'Gestion Real ' . $this->base);
+    }
+
     public function isAvailable(): bool
     {
-        return $this->client !== null || GestionRealClient::isConfigured();
+        return $this->client !== null || GestionRealClient::isConfigured($this->base);
     }
 
     public function client(): GestionRealClient
     {
-        return $this->client ??= GestionRealClient::fromConfig();
+        return $this->client ??= GestionRealClient::fromConfig($this->base);
+    }
+
+    /** Cliente sin cache vigente: lo que hay que pedir (para consultar varias empresas en paralelo). */
+    public function clienteCallIfNeeded(string $doc, bool $refresh, bool $allowStale = false): ?array
+    {
+        $doc = GestionRealClient::normalizeDoc($doc);
+        $prev = $this->allowStale;
+        $this->allowStale = $allowStale && !$refresh;
+        $cached = !$refresh && $this->hasCache('cliente:' . $doc);
+        $this->allowStale = $prev;
+        if (!GestionRealClient::isValidDoc($doc) || $cached) {
+            return null;
+        }
+        return [$this->client(), 'cliente', ['tipo_documento' => GestionRealClient::docType($doc), 'nro_documento' => $doc]];
+    }
+
+    /** Guarda la respuesta de una consulta en paralelo (ver clienteCallIfNeeded). */
+    public function storeClienteResponse(string $doc, array $res): void
+    {
+        $this->store('cliente:' . GestionRealClient::normalizeDoc($doc), GestionRealClient::listOf($res['clientes'] ?? [])[0] ?? ['__not_found' => true]);
     }
 
     /** La API de Gestion Real no busca por telefono: la asociacion se hace por documento (ver findByDocument). */
@@ -64,9 +98,15 @@ final class GestionRealAdapter implements CustomerProvider
     // ------------------------------------------------------------------ consultas
 
     /** Resumen de un cliente por DNI/CUIT, o null si no existe. */
-    public function findByDocument(string $doc, bool $refresh = false): ?array
+    public function findByDocument(string $doc, bool $refresh = false, bool $allowStale = false): ?array
     {
-        $raw = $this->rawCliente($doc, $refresh);
+        $prev = $this->allowStale;
+        $this->allowStale = $allowStale && !$refresh;
+        try {
+            $raw = $this->rawCliente($doc, $refresh);
+        } finally {
+            $this->allowStale = $prev;
+        }
         return $raw ? $this->normalizeCliente($raw, GestionRealClient::normalizeDoc($doc)) : null;
     }
 
@@ -258,11 +298,11 @@ final class GestionRealAdapter implements CustomerProvider
     /** Crea una orden de servicio verificada (ver GestionRealClient::createServiceOrder) e invalida la cache de ordenes. */
     public function createServiceOrder(string $clienteId, string $contratoId, string $observaciones): array
     {
-        $grupo = Config::get('GR_OS_GRUPO_ID');
+        $grupo = GestionRealClient::env($this->base, 'OS_GRUPO_ID');
         if (!$grupo) {
-            throw new GestionRealException('Falta GR_OS_GRUPO_ID en .env (grupo de las ordenes de servicio).');
+            throw new GestionRealException('Falta ' . ($this->base > 1 ? 'GR' . $this->base . '_' : 'GR_') . 'OS_GRUPO_ID en .env (grupo de las ordenes de servicio de ' . $this->name() . ').');
         }
-        $r = $this->client()->createServiceOrder($clienteId, $contratoId, $grupo, $observaciones, (string) Config::get('GR_OS_TIPO', 'CO'), (string) Config::get('GR_OS_SUCURSAL', '4'));
+        $r = $this->client()->createServiceOrder($clienteId, $contratoId, $grupo, $observaciones, (string) GestionRealClient::env($this->base, 'OS_TIPO', 'CO'), (string) GestionRealClient::env($this->base, 'OS_SUCURSAL', '4'));
         $this->forget('ordenes:' . $clienteId);
         return $r;
     }
@@ -274,9 +314,21 @@ final class GestionRealAdapter implements CustomerProvider
 
     // ------------------------------------------------------------------ normalizacion
 
+    /** Documento cuyo cliente ya se acaba de pedir (en paralelo con las otras empresas): no se vuelve a pedir. */
+    private ?string $freshDoc = null;
+
+    public function markClienteFresh(string $doc): void
+    {
+        $this->freshDoc = GestionRealClient::normalizeDoc($doc);
+    }
+
     private function rawCliente(string $doc, bool $refresh): ?array
     {
         $doc = GestionRealClient::normalizeDoc($doc);
+        if ($refresh && $this->freshDoc === $doc) {
+            $this->freshDoc = null;   // vale una sola vez (y sin refresh se respeta la vigencia normal de la cache)
+            $refresh = false;
+        }
         if (!GestionRealClient::isValidDoc($doc)) {
             throw new GestionRealException('Documento invalido: ingresa un DNI (sin puntos) o un CUIT de 11 digitos.', 422);
         }
@@ -603,8 +655,15 @@ final class GestionRealAdapter implements CustomerProvider
     public bool $servedStale = false;
     private bool $allowStale = false;
 
+    /** Clave de cache por empresa (la 1 sin prefijo, compatible con lo ya guardado). */
+    private function ck(string $key): string
+    {
+        return $this->base === 1 ? $key : 'b' . $this->base . ':' . $key;
+    }
+
     private function cached(string $key, callable $fetch, bool $refresh): mixed
     {
+        $key = $this->ck($key);
         $ttl = $this->ttl();
         if (!$refresh && $ttl > 0) {
             $row = Db::one('SELECT payload, fetched_at > UTC_TIMESTAMP() - INTERVAL ? SECOND AS fresh FROM gr_cache WHERE cache_key = ?', [$ttl, $key]);
@@ -619,13 +678,14 @@ final class GestionRealAdapter implements CustomerProvider
             }
         }
         $v = $fetch();
-        $this->store($key, $v);
+        $this->storeRaw($key, $v);
         return $v;
     }
 
     /** Hay dato usable en cache (vigente, o cualquiera si se permite mostrar lo ultimo guardado). */
     private function hasCache(string $key): bool
     {
+        $key = $this->ck($key);
         $ttl = $this->ttl();
         if ($ttl <= 0) {
             return false;
@@ -635,6 +695,11 @@ final class GestionRealAdapter implements CustomerProvider
     }
 
     private function store(string $key, mixed $v): void
+    {
+        $this->storeRaw($this->ck($key), $v);
+    }
+
+    private function storeRaw(string $key, mixed $v): void
     {
         if ($this->ttl() > 0 && $v !== null) {
             Db::exec(
@@ -646,13 +711,13 @@ final class GestionRealAdapter implements CustomerProvider
 
     private function cacheTime(string $key): ?int
     {
-        $t = Db::val('SELECT fetched_at FROM gr_cache WHERE cache_key = ?', [$key]);
+        $t = Db::val('SELECT fetched_at FROM gr_cache WHERE cache_key = ?', [$this->ck($key)]);
         return $t ? (int) strtotime($t . ' UTC') : null;
     }
 
     private function forget(string $key): void
     {
-        Db::exec('DELETE FROM gr_cache WHERE cache_key = ?', [$key]);
+        Db::exec('DELETE FROM gr_cache WHERE cache_key = ?', [$this->ck($key)]);
     }
 
     /** Limpia entradas viejas (cron). */

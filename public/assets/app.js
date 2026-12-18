@@ -726,7 +726,10 @@
       const c = p.customer;
       kids.push(h('div', { class: 'gr-preview lvl-' + c.level },
         h('b', { text: c.name }), pill(c.status_label, c.level),
-        kv(c.doc_label, c.doc), kv('Nro. cliente', c.number || c.id), kv('Domicilio', c.address || '-'), kv('Localidad', c.city || '-'),
+        kv(c.doc_label, c.doc),
+        (c.empresas || []).length > 1 ? kv('Cliente de', c.empresas.map((e) => e.name + ' (nro. ' + (e.number || e.id) + ')').join(' · '))
+          : kv('Nro. cliente', c.number || c.id), (c.empresas || []).length === 1 && (S.grConf.empresas || []).length > 1 ? kv('Empresa', c.empresa) : null,
+        kv('Domicilio', c.address || '-'), kv('Localidad', c.city || '-'),
         p.other_contacts && p.other_contacts.length ? h('div', { class: 'muted small', text: 'Ya asociado tambien a: ' + p.other_contacts.map((o) => '+' + o.phone).join(', ') }) : null,
         h('div', { class: 'row-btns' },
           h('button', { class: 'btn primary small', type: 'button', text: 'Asociar a este chat', onclick: () => grLink(c.doc) }),
@@ -767,6 +770,9 @@
         h('div', { class: 'alert', text: d.error || 'No se pudo leer la ficha.' }), linkInfo, actions)];
     }
     const P = d.profile, c = P.cliente, cu = P.cuenta;
+    // Varias empresas de Gestion Real: si el cliente esta en mas de una, todo se marca con su empresa
+    const multiEmp = (P.empresas || []).length > 1;
+    const empTxt = (P.empresas || []).map((e) => e.name + ' (nro. ' + (e.number || e.id) + (e.status_label ? ', ' + e.status_label : '') + ')').join(' · ');
     const out = [];
     if (switcher) out.push(switcher);
     // Soporte no recibe importes: solo un aviso si el cliente tiene deuda
@@ -775,34 +781,47 @@
     out.push(h('div', { class: 'card lvl-' + c.level },
       head('Cliente', c.level),
       h('div', { class: 'gr-name' }, h('b', { text: c.name }), pill(c.status_label, c.level)),
-      kv(c.doc_label, c.doc), kv('Nro. cliente', c.number || c.id),
+      kv(c.doc_label, c.doc),
+      multiEmp ? kv('Cliente de', empTxt) : kv('Nro. cliente', c.number || c.id),
+      !multiEmp && (S.grConf.empresas || []).length > 1 ? kv('Empresa', c.empresa || '-') : null,
       kv('Domicilio', c.address || '-'), kv('Localidad', c.city || '-'),
       view !== 'support' ? kv('Debito automatico', c.debito_automatico) : null,
       debtNote, linkInfo, others, actions,
       h('div', { class: 'muted small' + (G.loading ? ' gr-updating' : ''), text: G.loading ? 'Actualizando datos de Gestion Real…' : 'Datos de Gestion Real · ' + new Date(P.fetched_at).toLocaleTimeString('es-AR', { hour: '2-digit', minute: '2-digit' }) })));
 
-    // Cuenta: deuda total y UN solo boton con el link que paga el saldo total (payments_url_saldos)
-    const invs = cu.invoices || [];   // soporte no recibe facturas
-    const unpaid = invs.filter((f) => f.saldo > 0);
-    const pt = cu.pay_total || {};
-    const payMain = pt.mercadopago || pt.siro || pt.pagofacil || pt.macro || null;
-    const payName = { mercadopago: 'Mercado Pago', siro: 'Siro', pagofacil: 'Pago Facil', macro: 'Macro' };
-    const sendPay = (url) => toComposer(`Te paso el link para pagar tu saldo total de ${money(cu.debt)}: ${url}`);
-    const invRow = (f) => h('div', { class: 'gr-inv' + (f.vencida ? ' overdue' : '') },
-      h('div', { class: 'gr-inv-top' }, h('b', { text: f.numero }), h('span', { text: money(f.saldo > 0 ? f.saldo : f.importe) })),
-      h('div', { class: 'gr-inv-sub' }, h('span', { class: 'muted small', text: 'Vence ' + fmtD(f.fecha_vto) + (f.vencida ? ' · VENCIDA' : f.saldo > 0 ? '' : ' · Pagada') }),
-        f.url_pdf ? h('a', { class: 'small', href: f.url_pdf, target: '_blank', rel: 'noopener noreferrer', text: 'PDF' }) : null));
-    if (view !== 'support') out.push(h('div', { class: 'card lvl-' + cu.level },
-      head('Cuenta', cu.level),
-      h('div', { class: 'gr-debt' }, h('span', { class: 'muted', text: 'Deuda total' }), h('b', { class: 'lvl-text-' + cu.level, text: money(cu.debt) })),
-      cu.debt > 0.009 ? kv('Facturas impagas', String(cu.invoices_qty) + (cu.overdue_qty ? ` (${cu.overdue_qty} vencida${cu.overdue_qty > 1 ? 's' : ''})` : '')) : h('div', { class: 'muted small', text: 'Sin deuda.' }),
-      cu.debt > 0.009 && payMain ? h('button', { class: 'btn primary gr-pay', type: 'button', text: 'Enviar link de pago',
-        title: 'Pega en el mensaje el link para pagar el saldo total (' + money(cu.debt) + ')', onclick: () => sendPay(pt.mercadopago || payMain) }) : null,
-      cu.debt > 0.009 && !payMain ? h('div', { class: 'muted small', text: 'Gestion Real no devolvio link de pago del saldo total.' }) : null,
-      cu.debt > 0.009 && payMain && cu.pay_total_source === 'factura' ? h('div', { class: 'muted small', text: 'Link de la unica factura impaga.' }) : null,
-      Object.keys(pt).length > 1 && cu.debt > 0.009 ? h('details', { class: 'gr-more' }, h('summary', { text: 'Otros medios de pago' }),
-        h('div', { class: 'row-btns' }, ...Object.keys(pt).filter((k) => pt[k] !== (pt.mercadopago || payMain)).map((k) => h('button', { class: 'btn small', type: 'button', text: payName[k] || k, onclick: () => sendPay(pt[k]) })))) : null,
-      unpaid.length ? h('details', { class: 'gr-more' }, h('summary', { text: 'Ver facturas impagas (' + unpaid.length + ')' }), ...unpaid.map(invRow)) : null));
+    // Cuenta: deuda total y UN solo boton con el link que paga el saldo total (payments_url_saldos).
+    // Cliente de varias empresas: una cuenta por empresa (cada una con su deuda y su link).
+    const cuentaCard = (cu, title) => {
+      const invs = cu.invoices || [];   // soporte no recibe facturas
+      const unpaid = invs.filter((f) => f.saldo > 0);
+      const pt = cu.pay_total || {};
+      const payMain = pt.mercadopago || pt.siro || pt.pagofacil || pt.macro || null;
+      const payName = { mercadopago: 'Mercado Pago', siro: 'Siro', pagofacil: 'Pago Facil', macro: 'Macro' };
+      const sendPay = (url) => toComposer(`Te paso el link para pagar tu saldo ${cu.empresa && multiEmp ? 'de ' + cu.empresa + ' ' : 'total '}de ${money(cu.debt)}: ${url}`);
+      const invRow = (f) => h('div', { class: 'gr-inv' + (f.vencida ? ' overdue' : '') },
+        h('div', { class: 'gr-inv-top' }, h('b', { text: f.numero }), h('span', { text: money(f.saldo > 0 ? f.saldo : f.importe) })),
+        h('div', { class: 'gr-inv-sub' }, h('span', { class: 'muted small', text: 'Vence ' + fmtD(f.fecha_vto) + (f.vencida ? ' · VENCIDA' : f.saldo > 0 ? '' : ' · Pagada') }),
+          f.url_pdf ? h('a', { class: 'small', href: f.url_pdf, target: '_blank', rel: 'noopener noreferrer', text: 'PDF' }) : null));
+      return h('div', { class: 'card lvl-' + cu.level },
+        head(title, cu.level),
+        h('div', { class: 'gr-debt' }, h('span', { class: 'muted', text: 'Deuda total' }), h('b', { class: 'lvl-text-' + cu.level, text: money(cu.debt) })),
+        cu.debt > 0.009 ? kv('Facturas impagas', String(cu.invoices_qty) + (cu.overdue_qty ? ` (${cu.overdue_qty} vencida${cu.overdue_qty > 1 ? 's' : ''})` : '')) : h('div', { class: 'muted small', text: 'Sin deuda.' }),
+        cu.debt > 0.009 && payMain ? h('button', { class: 'btn primary gr-pay', type: 'button', text: 'Enviar link de pago',
+          title: 'Pega en el mensaje el link para pagar el saldo total (' + money(cu.debt) + ')', onclick: () => sendPay(pt.mercadopago || payMain) }) : null,
+        cu.debt > 0.009 && !payMain ? h('div', { class: 'muted small', text: 'Gestion Real no devolvio link de pago del saldo total.' }) : null,
+        cu.debt > 0.009 && payMain && cu.pay_total_source === 'factura' ? h('div', { class: 'muted small', text: 'Link de la unica factura impaga.' }) : null,
+        Object.keys(pt).length > 1 && cu.debt > 0.009 ? h('details', { class: 'gr-more' }, h('summary', { text: 'Otros medios de pago' }),
+          h('div', { class: 'row-btns' }, ...Object.keys(pt).filter((k) => pt[k] !== (pt.mercadopago || payMain)).map((k) => h('button', { class: 'btn small', type: 'button', text: payName[k] || k, onclick: () => sendPay(pt[k]) })))) : null,
+        unpaid.length ? h('details', { class: 'gr-more' }, h('summary', { text: 'Ver facturas impagas (' + unpaid.length + ')' }), ...unpaid.map(invRow)) : null);
+    };
+    if (view !== 'support') {
+      if (multiEmp) {
+        out.push(h('div', { class: 'gr-total muted small', text: 'Deuda total en las ' + P.cuentas.length + ' empresas: ' + money(cu.debt) }));
+        P.cuentas.forEach((x) => out.push(cuentaCard(x, 'Cuenta · ' + x.empresa)));
+      } else {
+        out.push(cuentaCard(cu, 'Cuenta'));
+      }
+    }
 
     // Contratos y conexiones
     const copyChips = (label, list, what) => list.length ? h('div', { class: 'gr-chips' }, h('span', { class: 'muted small gr-lbl', text: label }),
@@ -864,7 +883,7 @@
     const sup = view === 'support';
     P.contratos.forEach((k) => {
       out.push(h('div', { class: 'card lvl-' + k.level },
-        head('Contrato ' + k.id, k.level),
+        head('Contrato ' + k.id + (multiEmp ? ' · ' + k.empresa : ''), k.level),
         h('div', { class: 'gr-name' }, h('b', { text: k.nombre || 'Contrato' }), k.estado ? pill(k.estado, k.level) : (k.baja ? pill('Baja', 'bad') : null)),
         k.plan.length ? h('div', { class: 'gr-plan' }, ...k.plan.map((p) => h('span', { class: 'pill', text: p }))) : null,
         kv('Domicilio', [k.domicilio, k.localidad].filter(Boolean).join(', ') || '-'),
@@ -886,9 +905,10 @@
       else if (G.items) {
         if (!G.items.length) box.append(h('div', { class: 'muted small', text: 'Sin registros.' }));
         G.items.slice(0, 15).forEach((x) => {
-          if (G.tab === 'payments') box.append(h('div', { class: 'gr-row' }, h('div', null, h('b', { text: fmtD(x.fecha) }), h('div', { class: 'muted small', text: [x.recaudador, x.observaciones].filter(Boolean).join(' · ') || x.numero })), h('span', { text: money(x.total) })));
-          if (G.tab === 'invoices') box.append(h('div', { class: 'gr-row' }, h('div', null, h('b', { text: x.numero }), h('div', { class: 'muted small', text: 'Emitida ' + fmtD(x.fecha_emision) + (x.periodo_desde ? ' · Periodo ' + fmtD(x.periodo_desde) + ' a ' + fmtD(x.periodo_hasta) : '') })), h('span', { text: money(x.total) })));
-          if (G.tab === 'orders') box.append(h('div', { class: 'gr-row' }, h('div', null, h('b', { text: '#' + x.id + ' · ' + fmtD(x.creado) }), h('div', { class: 'muted small', text: (x.contrato ? 'Contrato ' + x.contrato + ' · ' : '') + (x.observaciones || '') })), pill(x.estado_label, x.level)));
+          const emp = x.empresa ? x.empresa + ' · ' : '';
+          if (G.tab === 'payments') box.append(h('div', { class: 'gr-row' }, h('div', null, h('b', { text: fmtD(x.fecha) }), h('div', { class: 'muted small', text: emp + ([x.recaudador, x.observaciones].filter(Boolean).join(' · ') || x.numero) })), h('span', { text: money(x.total) })));
+          if (G.tab === 'invoices') box.append(h('div', { class: 'gr-row' }, h('div', null, h('b', { text: x.numero }), h('div', { class: 'muted small', text: emp + 'Emitida ' + fmtD(x.fecha_emision) + (x.periodo_desde ? ' · Periodo ' + fmtD(x.periodo_desde) + ' a ' + fmtD(x.periodo_hasta) : '') })), h('span', { text: money(x.total) })));
+          if (G.tab === 'orders') box.append(h('div', { class: 'gr-row' }, h('div', null, h('b', { text: '#' + x.id + ' · ' + fmtD(x.creado) }), h('div', { class: 'muted small', text: emp + (x.contrato ? 'Contrato ' + x.contrato + ' · ' : '') + (x.observaciones || '') })), pill(x.estado_label, x.level)));
         });
       }
       if (G.tab === 'orders') box.append(grOrderForm(P));
@@ -903,7 +923,8 @@
     const list = active.length ? active : P.contratos;
     if (!list.length) return h('div', { class: 'muted small', text: 'El cliente no tiene contratos para generar una orden.' });
     if (!G.osOpen) return h('button', { class: 'btn small primary', type: 'button', text: '+ Nueva orden de servicio', onclick: () => { G.osOpen = true; renderInfo(); } });
-    const sel = h('select', { 'aria-label': 'Contrato' }, ...list.map((k) => h('option', { value: k.id, text: `${k.id} · ${k.nombre || ''} ${k.domicilio ? '(' + k.domicilio + ')' : ''}` })));
+    const multi = (P.empresas || []).length > 1;
+    const sel = h('select', { 'aria-label': 'Contrato' }, ...list.map((k) => h('option', { value: k.key || k.id, text: `${k.id}${multi ? ' · ' + k.empresa : ''} · ${k.nombre || ''} ${k.domicilio ? '(' + k.domicilio + ')' : ''}` })));
     const obs = h('textarea', { rows: 3, maxlength: 1000, placeholder: 'Motivo / observaciones para el tecnico', 'aria-label': 'Observaciones' });
     const btn = h('button', { class: 'btn small primary', type: 'button', text: 'Crear orden', onclick: async () => {
       if (!obs.value.trim()) { toast('Escribi el motivo de la orden', true); return; }
@@ -1067,17 +1088,22 @@
     ins.value = set.instructions;
     const re = h('select', { disabled: !canEdit }, ...[['low', 'Bajo (mas rapido, recomendado)'], ['medium', 'Medio'], ['high', 'Alto (mas lento)']].map(([v, t]) => h('option', { value: v, text: t })));
     re.value = set.reasoning;
+    const hu = h('input', { type: 'checkbox', checked: set.human !== false, disabled: !canEdit });
+    const ht = h('input', { type: 'checkbox', checked: set.human_typos !== false, disabled: !canEdit });
     const depSel = (val) => { const x = h('select', { disabled: !canEdit }, h('option', { value: '', text: 'Sin departamento' }), ...S.departments.map((d) => h('option', { value: d.id, text: d.name }))); x.value = val ?? ''; return x; };
     const ds = depSel(set.dept_support), db = depSel(set.dept_billing), dv = depSel(set.dept_sales);
     const cfgCard = h('div', { class: 'card' }, h('h4', { text: 'Configuracion' }),
       h('label', { class: 'switch' }, en, h('span', { text: 'Responder con IA las conversaciones nuevas y las que no tiene ningun operador' })),
       h('div', { class: 'form-grid' }, field('Nombre de la empresa', co), field('Razonamiento', re)),
       field('Instrucciones de la empresa (tono, horarios, reglas propias)', ins),
+      h('label', { class: 'switch' }, hu, h('span', { text: 'Modo humano: marca como leido un momento despues, muestra "escribiendo..." segun el largo y parte las respuestas largas en varios mensajes' })),
+      h('label', { class: 'switch' }, ht, h('span', { text: 'Pequenas imperfecciones al escribir (a veces sin punto final, alguna tilde olvidada o un error de tipeo menor; nunca en numeros, links ni nombres)' })),
+      h('p', { class: 'muted small', text: 'Ayuda a que WhatsApp no tome la cuenta como un robot. Las respuestas tardan unos segundos mas.' }),
       h('p', { class: 'muted small', text: 'Cuando la IA deriva a una persona, la conversacion pasa a este departamento:' }),
       h('div', { class: 'form-grid' }, field('Soporte tecnico', ds), field('Administracion / pagos', db), field('Ventas / altas', dv)),
       canEdit ? h('button', { class: 'btn primary', type: 'button', text: 'Guardar configuracion', onclick: async () => {
         try {
-          await api('POST', 'admin/ai', { enabled: en.checked, company: co.value, instructions: ins.value, reasoning: re.value, dept_support: ds.value || null, dept_billing: db.value || null, dept_sales: dv.value || null });
+          await api('POST', 'admin/ai', { enabled: en.checked, company: co.value, instructions: ins.value, reasoning: re.value, dept_support: ds.value || null, dept_billing: db.value || null, dept_sales: dv.value || null, human: hu.checked, human_typos: ht.checked });
           await reloadCatalogs(); toast('Configuracion guardada'); reload();
         } catch (e) { toast(e.message, true); }
       } }) : h('p', { class: 'muted small', text: 'Solo un administrador puede cambiar la configuracion.' }));
@@ -1110,7 +1136,7 @@
     drawClosed();
     const cd = h('input', { type: 'date', disabled: !canEdit });
     const addClosed = canEdit ? h('button', { class: 'btn small', type: 'button', text: 'Agregar fecha', onclick: () => { if (cd.value && !closed.includes(cd.value)) { closed.push(cd.value); closed.sort(); drawClosed(); } cd.value = ''; } }) : null;
-    const hMsg = h('textarea', { rows: 3, maxlength: 600, disabled: !canEdit });
+    const hMsg = h('textarea', { rows: 7, maxlength: 2000, disabled: !canEdit });
     hMsg.value = hrs.message || '';
     const hoursCard = h('div', { class: 'card' }, h('h4', { text: 'Horario de atencion' }),
       h('label', { class: 'switch' }, hEn, h('span', { text: 'Usar horario de atencion: fuera de este horario, cuando la IA pase el chat a una persona, el cliente recibe el aviso de abajo' })),
@@ -1118,7 +1144,7 @@
       h('p', { class: 'muted small', text: 'Hora de Argentina. Hasta dos franjas por dia (por ejemplo 08:00 a 12:00 y 16:00 a 20:00). La IA sigue respondiendo las 24 horas; el horario solo define cuando hay personas.' }),
       ...dayRows, copyWeek,
       h('h5', { text: 'Dias cerrados (feriados)' }), closedList, h('div', { class: 'row-btns' }, cd, addClosed),
-      field('Mensaje fuera de horario ({proximo} se reemplaza por "manana a las 08:00", "el lunes a las 08:00", etc.)', hMsg),
+      field('Mensaje fuera de horario ({proximo} se reemplaza por "manana a las 08:00", "el lunes a las 08:00", etc.). Podes cargar varias versiones separadas por una linea con ---: se elige una al azar', hMsg),
       canEdit ? h('button', { class: 'btn primary', type: 'button', text: 'Guardar horario', onclick: async () => {
         const days = {};
         DAYS.forEach(([d]) => { const R = rows[d]; days[d] = R.open.checked ? [[R.a1.value, R.b1.value], [R.a2.value, R.b2.value]].filter((x) => x[0] || x[1]) : []; });
@@ -1183,8 +1209,10 @@
       const wait = h('div', { class: 'ai-test-msg assistant meta', text: 'Pensando...' }); log.append(wait); log.scrollTop = log.scrollHeight;
       try {
         const d = await api('POST', 'admin/ai/test', { history: AIT.history.filter((m) => !m.meta), state: AIT.state, phone: AIT.phone });
-        AIT.history.push({ role: 'assistant', content: d.reply });
         const extra = [];
+        // Cierre ("gracias", "👍"): en el chat real no se envia nada, asi que tampoco queda en el historial de la prueba.
+        if (d.silent) extra.push('No responde: el cliente solo agradece o se despide (en el chat real no se envia nada)');
+        else AIT.history.push({ role: 'assistant', content: d.reply });
         if (d.tools.length) extra.push('Uso: ' + d.tools.join(', '));
         if (d.handoff) extra.push('Derivaria a ' + d.handoff.area + (d.handoff.summary ? ': ' + d.handoff.summary : ''));
         if (d.order) extra.push('Crearia una orden de servicio (en la prueba no se crea): ' + d.order);
@@ -1323,15 +1351,46 @@
     body.replaceChildren(groupCard, activeCard, resolvedCard, msgCard);
   }
   async function renderSysAdmin(body) {
-    const [st, er, au] = await Promise.all([api('GET', 'whatsapp/status'), api('GET', 'admin/errors'), api('GET', 'admin/audit')]);
+    const [st, er, au, hl] = await Promise.all([api('GET', 'whatsapp/status'), api('GET', 'admin/errors'), api('GET', 'admin/audit'), api('GET', 'admin/health').catch(() => null)]);
     const fmt = (s) => new Date(s.replace(' ', 'T') + 'Z').toLocaleString('es-AR');
+    const healthCard = h('div', { class: 'card' });
+    paintHealth(healthCard, hl);
     body.replaceChildren(
+      healthCard,
       h('div', { class: 'card' }, h('h4', { text: 'WhatsApp (Evolution API)' }),
         kv('Estado de la conexion', st.error ? 'Sin respuesta' : st.state), st.error ? h('div', { class: 'alert', text: st.error }) : null,
         h('button', { class: 'btn primary', type: 'button', text: 'Vincular / administrar WhatsApp', onclick: openWaConnect }),
         kv('Eventos de webhook con error', String(er.webhooks_failed))),
       h('div', { class: 'card' }, h('h4', { text: 'Ultimos errores' }), ...(er.items.length ? er.items.slice(0, 25).map((x) => h('div', { class: 'rowline' }, h('span', { class: 'muted', text: fmt(x.created_at) }), h('b', { text: x.source }), h('span', { class: 'grow', text: x.message }))) : [h('div', { class: 'muted', text: 'Sin errores registrados.' })])),
       h('div', { class: 'card' }, h('h4', { text: 'Historial de acciones' }), ...au.items.slice(0, 40).map((x) => h('div', { class: 'rowline' }, h('span', { class: 'muted', text: fmt(x.created_at) }), h('b', { text: x.operator || 'sistema' }), h('span', { class: 'grow', text: x.action + (x.entity ? ` (${x.entity} ${x.entity_id ?? ''})` : '') })))));
+  }
+
+  /** Medidor de salud del numero: puntaje 0-100, semaforo y el detalle de cada senal con que conviene corregir. */
+  function paintHealth(card, hl) {
+    const lvlTxt = { ok: 'Bien', warn: 'Atencion', bad: 'Riesgo', na: 'Sin datos' };
+    const refresh = h('button', { class: 'btn', type: 'button', text: 'Recalcular', onclick: async () => {
+      refresh.disabled = true; refresh.textContent = 'Calculando...';
+      try { paintHealth(card, await api('GET', 'admin/health?refresh=1')); } catch (e) { toast(e.message, true); refresh.disabled = false; refresh.textContent = 'Recalcular'; }
+    } });
+    if (!hl) {
+      card.className = 'card lvl-unknown';
+      card.replaceChildren(h('h4', { text: 'Salud de WhatsApp' }), h('div', { class: 'muted', text: 'No se pudo calcular.' }), refresh);
+      return;
+    }
+    card.className = 'card health lvl-' + hl.level;
+    const hist = (hl.history || []).map((x) => h('span', { class: 'hbar lvl-' + (x.s >= 80 ? 'ok' : x.s >= 55 ? 'warn' : 'bad'), title: x.d + ': ' + x.s, style: 'height:' + Math.max(8, x.s * 0.32) + 'px' }));
+    card.replaceChildren(
+      h('h4', { text: 'Salud de WhatsApp (estimada)' }),
+      h('div', { class: 'health-top' },
+        h('div', { class: 'health-score lvl-' + hl.level }, h('b', { text: String(hl.score) }), h('span', { text: '/100' })),
+        h('div', { class: 'grow' }, h('div', { class: 'health-sum', text: hl.summary }),
+          h('div', { class: 'muted small', text: 'Calculado ' + new Date(hl.at * 1000).toLocaleTimeString('es-AR', { hour: '2-digit', minute: '2-digit' }) + ' · se actualiza cada 10 minutos al abrir esta pantalla' })),
+        hist.length > 1 ? h('div', { class: 'health-hist', title: 'Ultimos dias' }, ...hist) : null),
+      ...hl.checks.map((c) => h('div', { class: 'health-row' },
+        h('span', { class: 'pill lvl-' + c.level, text: lvlTxt[c.level] || c.level }),
+        h('div', { class: 'grow' }, h('div', null, h('b', { text: c.label + ': ' }), c.value), c.tip ? h('div', { class: 'muted small', text: c.tip }) : null))),
+      h('div', { class: 'muted small', text: 'WhatsApp no informa un puntaje real: esto resume las senales que se sabe que influyen en los bloqueos, con los datos del chat.' }),
+      refresh);
   }
 
   // ------------------------------------------------------------------ vincular WhatsApp (QR / codigo)

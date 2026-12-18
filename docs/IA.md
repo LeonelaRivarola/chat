@@ -43,6 +43,16 @@ En la atencion, la IA recibe los cortes activos y los compara con el domicilio d
 Que decirle al cliente cuando esta en zona de corte se define en la base de conocimiento.
 Por ejemplo, en un documento "Cortes masivos": "Si el domicilio del cliente esta en la zona de un corte activo, decile que hay un trabajo en su zona, que el servicio vuelve cuando terminen y no generes orden de servicio".
 
+## Varias empresas en Gestion Real
+
+Con `GR2_CUIT` y `GR2_SECRET` en `.env` (misma URL, otro CUIT y secret), cada DNI se busca en las dos empresas al mismo tiempo:
+
+- Si esta en una sola, se trabaja con esa (el panel muestra la empresa).
+- Si esta en las dos, se junta todo en una sola ficha: contratos de ambas (marcados con su empresa), una cuenta por empresa con su deuda y su link de pago, y el historial de pagos, comprobantes y ordenes de las dos.
+- Los contratos de la segunda empresa se identifican como `2:NUMERO` (por ejemplo `2:310625`), asi no se confunden numeros iguales de empresas distintas.
+- Las ordenes de servicio se crean en la empresa del contrato, con su grupo (`GR_OS_GRUPO_ID` o `GR2_OS_GRUPO_ID`).
+- OLT Cloud es uno solo para las dos.
+
 ## Consumo de la base de datos
 
 TiDB Cloud cobra por consulta (Request Units). Para gastar poco:

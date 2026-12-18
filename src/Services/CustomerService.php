@@ -9,7 +9,7 @@ use Chat\Core\Db;
 use Chat\Core\Log;
 use Chat\Integrations\GestionReal\GestionRealClient;
 use Chat\Integrations\GestionReal\GestionRealException;
-use Chat\Integrations\GestionRealAdapter;
+use Chat\Integrations\GestionRealMulti;
 
 /**
  * Asociacion telefono (contacto de WhatsApp) <-> cliente de Gestion Real, por DNI/CUIT.
@@ -25,13 +25,14 @@ final class CustomerService
     /** Vistas del panel del cliente. La de cada operador sale de su departamento (departments.panel_view). */
     public const VIEWS = ['full' => 'Completa', 'billing' => 'Administracion', 'support' => 'Soporte'];
 
-    public function __construct(private ?GestionRealAdapter $gr = null)
+    public function __construct(private ?GestionRealMulti $gr = null)
     {
     }
 
-    public function gr(): GestionRealAdapter
+    /** Todas las empresas de Gestion Real configuradas (GR_*, GR2_*): un DNI se busca en todas a la vez. */
+    public function gr(): GestionRealMulti
     {
-        return $this->gr ??= new GestionRealAdapter();
+        return $this->gr ??= new GestionRealMulti();
     }
 
     public function available(): bool
@@ -76,7 +77,7 @@ final class CustomerService
             throw $this->apiError($e);
         }
         if (!$c) {
-            throw new ApiException('No hay ningun cliente con ' . (strlen($doc) === 11 ? 'CUIT ' : 'DNI ') . $doc . ' en Gestion Real.', 404, ['code' => 'not_found']);
+            throw new ApiException('No hay ningun cliente con ' . (strlen($doc) === 11 ? 'CUIT ' : 'DNI ') . $doc . ' en Gestion Real' . ($this->gr()->isMulti() ? ' (se busco en todas las empresas)' : '') . '.', 404, ['code' => 'not_found']);
         }
         $other = $this->otherContactsWithDoc($doc, null);
         unset($c['phones']);
@@ -118,7 +119,10 @@ final class CustomerService
             'ai' => 'La IA asocio (' . ($how ?? 'documento informado por el cliente') . ')',
             default => 'Se asocio automaticamente (documento informado por el cliente)',
         };
-        $this->systemNote($convId, $op['id'] ?? null, $who . ' el cliente ' . $c['name'] . ' - ' . $c['doc_label'] . ' ' . $doc . ' - nro. ' . ($c['number'] ?? $c['id']));
+        $emp = count($c['empresas'] ?? []) > 1
+            ? ' - cliente en ' . implode(' y ', array_map(static fn ($e) => $e['name'] . ' (nro. ' . ($e['number'] ?? $e['id']) . ')', $c['empresas']))
+            : ' - nro. ' . ($c['number'] ?? $c['id']) . ($this->gr()->isMulti() ? ' en ' . $c['empresa'] : '');
+        $this->systemNote($convId, $op['id'] ?? null, $who . ' el cliente ' . $c['name'] . ' - ' . $c['doc_label'] . ' ' . $doc . $emp);
         Log::audit($op['id'] ?? null, 'customer_link', 'conversation', $convId, $source . ' doc=' . $doc . ' id=' . $c['id']);
         return $c;
     }
@@ -218,8 +222,12 @@ final class CustomerService
             unset($k);
             $p['conexiones_sin_contrato'] = [];
         } elseif ($view === 'support') {
-            $cu = $p['cuenta'];
-            $p['cuenta'] = ['has_debt' => $cu['debt'] > 0.009, 'overdue_qty' => $cu['overdue_qty'], 'level' => $cu['level']];
+            $cut = static fn (array $cu) => ['has_debt' => $cu['debt'] > 0.009, 'overdue_qty' => $cu['overdue_qty'], 'level' => $cu['level']]
+                + (isset($cu['empresa']) ? ['empresa' => $cu['empresa'], 'base' => $cu['base']] : []);
+            $p['cuenta'] = $cut($p['cuenta']);
+            if (isset($p['cuentas'])) {
+                $p['cuentas'] = array_map($cut, $p['cuentas']);
+            }
         }
         return $p;
     }
@@ -309,13 +317,16 @@ final class CustomerService
         $lines = [];
         $faults = [];
         $contracts = [];   // contrato => domicilio (solo los que tienen conexion)
+        $multi = count($p['empresas'] ?? []) > 1;
         foreach ($p['contratos'] as $k) {
+            $kid = (string) ($k['key'] ?? $k['id']);
+            $emp = $multi ? ' de ' . $k['empresa'] : '';
             if ($k['conexiones']) {
-                $contracts[(string) $k['id']] = trim($k['domicilio'] . ', ' . $k['localidad'], ', ')
-                    . (\Chat\Integrations\OLTCloudAdapter::isWiredContract($k) ? ' (cableado)' : '');
+                $contracts[$kid] = trim($k['domicilio'] . ', ' . $k['localidad'], ', ')
+                    . (\Chat\Integrations\OLTCloudAdapter::isWiredContract($k) ? ' (cableado)' : '') . $emp;
             }
             if (!$k['conexiones']) {
-                $lines[] = '- Contrato ' . $k['id'] . ' (' . ($k['plan'][0] ?? $k['nombre'] ?: 'Contrato ' . $k['id']) . ', estado ' . ($k['estado'] ?: '-') . '): sin conexion tecnica registrada';
+                $lines[] = '- Contrato ' . $kid . $emp . ' (' . ($k['plan'][0] ?? $k['nombre'] ?: 'Contrato ' . $k['id']) . ', estado ' . ($k['estado'] ?: '-') . '): sin conexion tecnica registrada';
                 continue;
             }
             $wired = \Chat\Integrations\OLTCloudAdapter::isWiredContract($k);
@@ -323,7 +334,7 @@ final class CustomerService
                 $name = $cx['aliases'][0] ?? ($cx['usuarios'][0] ?? 'contrato ' . $k['id']);
                 $tipo = implode('/', array_column($cx['grupos'], 'tipo')) ?: 'conexion';
                 $head = '- Conexion "' . $name . '" (' . $tipo . ', IP ' . ($cx['ips'][0] ?? '-') . ', ONU ' . ($wired ? 'no tiene' : ($cx['onus'][0] ?? '-')) . ($cx['nodos'] ? ', nodo ' . $cx['nodos'][0] : '') . ')'
-                    . ($cx['estado'] ? ' [' . $cx['estado']['label'] . ']' : '') . ' - contrato ' . $k['id'] . ' en ' . trim($k['domicilio'] . ', ' . $k['localidad'], ', ');
+                    . ($cx['estado'] ? ' [' . $cx['estado']['label'] . ']' : '') . ' - contrato ' . $kid . $emp . ' en ' . trim($k['domicilio'] . ', ' . $k['localidad'], ', ');
                 if ($wired) {
                     $lines[] = $head . ': CONEXION CABLEADA (le llega un cable UTP desde el equipo del edificio): el cliente NO tiene fibra ni ONU en su casa. Trata el caso como cliente SIN informacion de ONU: no hay falla de fibra ni orden de servicio.';
                     continue;
@@ -344,7 +355,7 @@ final class CustomerService
                     . (($o['signal_age_days'] ?? 0) >= 1 ? ', ultima medicion hace ' . $o['signal_age_days'] . ' dia(s)' : '')
                     . (!empty($o['fiber_fault']) ? ', FALLA DE FIBRA CONFIRMADA: ' . $o['fiber_fault'] : '');
                 if (!empty($o['fiber_fault'])) {
-                    $faults[(string) $k['id']] = $line . (($o['by'] ?? 'sn') === 'alias' ? ' [ONU encontrada en OLT Cloud por el nombre "' . ($o['alias_used'] ?? '') . '"' . (!empty($o['serial']) ? ', serie ' . $o['serial'] : '') . ']' : '');
+                    $faults[$kid] = $line . (($o['by'] ?? 'sn') === 'alias' ? ' [ONU encontrada en OLT Cloud por el nombre "' . ($o['alias_used'] ?? '') . '"' . (!empty($o['serial']) ? ', serie ' . $o['serial'] : '') . ']' : '');
                 }
                 $lines[] = $line;
             }
@@ -362,20 +373,28 @@ final class CustomerService
         } catch (\Throwable $e) {
             return 'No se pudo consultar la cuenta: ' . $e->getMessage();
         }
-        $cu = $p['cuenta'];
         $money = static fn (float $v) => '$' . number_format($v, 2, ',', '.');
-        $l = ['Cliente: ' . $p['cliente']['name'] . ' (nro. ' . ($p['cliente']['number'] ?? $p['cliente']['id']) . ', estado ' . ($p['cliente']['status_label'] ?: '-') . ')'];
-        if ($cu['debt'] > 0.009) {
-            $l[] = 'Deuda total: ' . $money($cu['debt']) . ($cu['overdue_qty'] > 0 ? ' (' . $cu['overdue_qty'] . ' factura(s) vencida(s))' : ' (sin facturas vencidas)');
-            $link = $cu['pay_total']['mercadopago'] ?? $cu['pay_total']['siro'] ?? null;
-            $l[] = $link ? 'Link para pagar el saldo total: ' . $link : 'No hay link de pago disponible: puede pagar por los medios habituales o pedir ayuda a administracion.';
-        } else {
-            $l[] = 'No tiene deuda.';
+        $multi = count($p['empresas'] ?? []) > 1;
+        $l = ['Cliente: ' . $p['cliente']['name'] . ($multi
+            ? ' (cliente de ' . implode(' y ', array_map(static fn ($e) => $e['name'] . ' nro. ' . ($e['number'] ?? $e['id']) . ', estado ' . ($e['status_label'] ?: '-'), $p['empresas'])) . ')'
+            : ' (nro. ' . ($p['cliente']['number'] ?? $p['cliente']['id']) . ', estado ' . ($p['cliente']['status_label'] ?: '-') . ')')];
+        foreach ($multi ? $p['cuentas'] : [$p['cuenta']] as $cu) {
+            $pre = $multi ? $cu['empresa'] . ': ' : '';
+            if ($cu['debt'] > 0.009) {
+                $l[] = $pre . 'Deuda total: ' . $money($cu['debt']) . ($cu['overdue_qty'] > 0 ? ' (' . $cu['overdue_qty'] . ' factura(s) vencida(s))' : ' (sin facturas vencidas)');
+                $link = $cu['pay_total']['mercadopago'] ?? $cu['pay_total']['siro'] ?? null;
+                $l[] = $pre . ($link ? 'Link para pagar el saldo total: ' . $link : 'No hay link de pago disponible: puede pagar por los medios habituales o pedir ayuda a administracion.');
+            } else {
+                $l[] = $pre . 'No tiene deuda.';
+            }
+        }
+        if ($multi) {
+            $l[] = 'Son empresas distintas: cada una tiene su deuda y su link de pago. Si el cliente pregunta por "su deuda", decile la de cada una.';
         }
         $l[] = 'Debito automatico: ' . $p['cliente']['debito_automatico'];
         foreach ($p['contratos'] as $k) {
             $states = array_values(array_unique(array_filter(array_map(static fn ($c) => $c['estado']['label'] ?? null, $k['conexiones']))));
-            $l[] = '- Contrato ' . $k['id'] . ' (' . ($k['plan'][0] ?? $k['nombre'] ?: 'sin plan') . ') en ' . trim($k['domicilio'] . ', ' . $k['localidad'], ', ')
+            $l[] = '- Contrato ' . ($k['key'] ?? $k['id']) . ($multi ? ' de ' . $k['empresa'] : '') . ' (' . ($k['plan'][0] ?? $k['nombre'] ?: 'sin plan') . ') en ' . trim($k['domicilio'] . ', ' . $k['localidad'], ', ')
                 . ': contrato ' . ($k['estado'] ?: '-') . ($states ? ', conexion ' . implode('/', $states) : '');
         }
         return implode("\n", $l);
@@ -436,19 +455,18 @@ final class CustomerService
     }
 
     /**
-     * Ordenes de servicio abiertas (Pendiente o Confirmada) del cliente, consultadas en el momento en Gestion Real.
-     * Con $contrato, solo las de ese contrato. Sin importar la antiguedad.
+     * Ordenes de servicio abiertas (Pendiente o Confirmada) del cliente en todas sus empresas, consultadas en el momento.
+     * Con $contractKey ("310625" o "2:310625"), solo las de ese contrato. Sin importar la antiguedad.
      */
-    public function openOrdersForRef(string $clienteId, ?string $contrato = null): array
+    public function openOrders(string $doc, ?string $contractKey = null): array
     {
-        return array_values(array_filter($this->gr()->orders($clienteId, true), static fn ($o) =>
-            in_array($o['estado'], ['PEND', 'CONF'], true) && ($contrato === null || $contrato === '' || (string) $o['contrato'] === (string) $contrato)));
+        return array_values(array_filter($this->gr()->history('orders', $doc, true), static fn ($o) =>
+            in_array($o['estado'], ['PEND', 'CONF'], true) && ($contractKey === null || $contractKey === '' || (string) $o['contrato_key'] === $contractKey)));
     }
 
     public function openOrdersForDoc(string $doc): array
     {
-        $c = $this->gr()->findByDocument($doc);
-        return ($c && $c['id'] !== '') ? $this->openOrdersForRef((string) $c['id']) : [];
+        return $this->openOrders($doc);
     }
 
     /** idcustomer de la conversacion (para recibos, comprobantes y ordenes). */

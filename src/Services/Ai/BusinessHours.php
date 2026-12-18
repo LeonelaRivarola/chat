@@ -14,7 +14,8 @@ final class BusinessHours
 {
     public const TZ = 'America/Argentina/Buenos_Aires';
     public const DAY_NAMES = ['domingo', 'lunes', 'martes', 'miercoles', 'jueves', 'viernes', 'sabado'];
-    public const DEFAULT_MESSAGE = 'En este momento no tenemos agentes disponibles. Voy a transferir tu chat para que te respondan cuando vuelva a haber disponibilidad ({proximo}).';
+    /** Varias versiones separadas por una linea con "---": se elige una al azar en cada envio. */
+    public const DEFAULT_MESSAGE = "En este momento no tenemos agentes disponibles. Voy a transferir tu chat para que te respondan cuando vuelva a haber disponibilidad ({proximo}).\n---\nAhora estamos fuera del horario de atencion. Dejo tu consulta para que una persona del equipo te responda {proximo}.\n---\nGracias por escribirnos. En este momento no hay nadie del equipo disponible: te van a responder {proximo}.";
 
     /** @return array{enabled:bool, days:array<int,array<int,array{0:string,1:string}>>, closed:string[], message:string} */
     public static function config(): array
@@ -69,8 +70,8 @@ final class BusinessHours
         $closed = array_keys($closed);
         sort($closed);
         $msg = trim((string) ($in['message'] ?? ''));
-        if (mb_strlen($msg) > 600) {
-            throw new ApiException('El mensaje de fuera de horario supera los 600 caracteres.');
+        if (mb_strlen($msg) > 2000) {
+            throw new ApiException('Los mensajes de fuera de horario superan los 2000 caracteres.');
         }
         $enabled = !empty($in['enabled']) && $in['enabled'] !== '0';
         if ($enabled && !array_filter($days)) {
@@ -157,7 +158,8 @@ final class BusinessHours
     {
         $cfg ??= self::config();
         $next = self::describeOpening(self::nextOpening($at, $cfg), $at);
-        $msg = str_replace('{proximo}', $next, $cfg['message']);
+        $variants = array_values(array_filter(array_map('trim', preg_split('/^\s*-{3,}\s*$/m', $cfg['message']) ?: []), static fn ($v) => $v !== ''));
+        $msg = str_replace('{proximo}', $next, $variants ? $variants[array_rand($variants)] : $cfg['message']);
         return trim(preg_replace('/\s*\(\s*\)/u', '', $msg) ?? $msg);
     }
 

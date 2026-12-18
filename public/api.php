@@ -185,7 +185,8 @@ try {
         Http::json([
             'items' => array_map(static fn ($a) => ['key' => $a->key(), 'label' => $a->label(), 'available' => $a->isAvailable()],
                 [new \Chat\Integrations\GestionRealAdapter(), new \Chat\Integrations\OLTCloudAdapter()]),
-            'gestion_real' => ['service_orders' => (bool) \Chat\Core\Config::get('GR_OS_GRUPO_ID'), 'auto_link' => \Chat\Core\Config::get('GR_AUTO_LINK') === '1'],
+            'gestion_real' => ['service_orders' => ($grm = new \Chat\Integrations\GestionRealMulti())->hasServiceOrders(), 'auto_link' => \Chat\Core\Config::get('GR_AUTO_LINK') === '1',
+                'empresas' => array_values(array_map(static fn ($a) => ['base' => $a->base(), 'name' => $a->name()], $grm->adapters()))],
             'ai' => ['active' => AiSettings::active(), 'configured' => \Chat\Integrations\Ai\LlmClient::isConfigured()],
         ]);
     }
@@ -248,36 +249,32 @@ function customerRoutes(int $convId, string $action, string $method, array $in, 
                 Http::json(['available' => false, 'items' => []]);
             }
             $contact = $svc->linkedCustomer($convId);
-            $targets = \Chat\Integrations\OLTCloudAdapter::targetsFromProfile($svc->gr()->profile((string) $contact['customer_doc'], false, true));
+            $targets = \Chat\Integrations\OLTCloudAdapter::targetsFromProfile($svc->gr()->profile((string) $contact['customer_doc'], false, true));   // todas las empresas
             Http::json(['available' => true, 'items' => $targets ? $olt->status($targets, $refresh) : (object) []]);
         }
         if (in_array($action, ['payments', 'invoices'], true) && $view === 'support') {
             throw new ApiException('Tu departamento no tiene acceso a pagos ni comprobantes.', 403);
         }
         if (in_array($action, ['payments', 'invoices', 'orders'], true) && $method === 'GET') {
-            $ref = (string) $svc->linkedCustomer($convId)['customer_ref'];
-            $gr = $svc->gr();
-            Http::json(['items' => match ($action) {
-                'payments' => $gr->payments($ref, $refresh),
-                'invoices' => $gr->documents($ref, $refresh),
-                'orders' => $gr->orders($ref, $refresh),
-            }]);
+            // De todas las empresas donde esta el cliente (cada item dice de cual, si hay varias).
+            Http::json(['items' => $svc->gr()->history($action, (string) $svc->linkedCustomer($convId)['customer_doc'], $refresh)]);
         }
         if ($action === 'orders' && $method === 'POST') {
             $contact = $svc->linkedCustomer($convId);
             $contrato = trim((string) ($in['contrato_id'] ?? ''));
             $obs = trim((string) ($in['observaciones'] ?? ''));
-            if ($contrato === '' || !preg_match('/^[\w-]{1,32}$/', $contrato)) {
+            if ($contrato === '' || !preg_match('/^(\d:)?[\w-]{1,32}$/', $contrato)) {
                 throw new ApiException('Elegi el contrato de la orden.');
             }
             if ($obs === '' || mb_strlen($obs) > 1000) {
                 throw new ApiException('Escribi el motivo de la orden (hasta 1000 caracteres).');
             }
-            $r = $svc->gr()->createServiceOrder((string) $contact['customer_ref'], $contrato, $obs);
+            $doc = (string) $contact['customer_doc'];
+            $r = $svc->gr()->createServiceOrder($doc, $contrato, $obs);
             Db::exec("INSERT INTO internal_notes (conversation_id, operator_id, kind, body) VALUES (?, ?, 'system', ?)",
-                [$convId, $me['id'], $me['name'] . ' creo la orden de servicio #' . $r['order_id'] . ' (contrato ' . $contrato . '): ' . mb_substr($obs, 0, 300)]);
+                [$convId, $me['id'], $me['name'] . ' creo la orden de servicio #' . $r['order_id'] . ' (contrato ' . $contrato . ($svc->gr()->isMulti() ? ', ' . $r['empresa'] : '') . '): ' . mb_substr($obs, 0, 300)]);
             Log::audit((int) $me['id'], 'service_order_create', 'conversation', $convId, 'os=' . $r['order_id'] . ' contrato=' . $contrato . ' via=' . $r['confirmed_by']);
-            Http::json(['order_id' => $r['order_id'], 'confirmed_by' => $r['confirmed_by'], 'items' => $svc->gr()->orders((string) $contact['customer_ref'], true)], 201);
+            Http::json(['order_id' => $r['order_id'], 'confirmed_by' => $r['confirmed_by'], 'items' => $svc->gr()->history('orders', $doc, true)], 201);
         }
     } catch (GestionRealException $e) {
         throw $svc->apiError($e);
@@ -297,6 +294,9 @@ function whatsappConnectionRoutes(string $action, string $method, array $in, arr
     try {
         $evo = EvolutionAdapter::fromConfig();
         $state = $evo->connectionState()['state'];
+        if ($method === 'POST') {
+            \Chat\Services\WhatsAppGuard::manualAction();   // vinculando o desvinculando a mano: el vigilante no se mete
+        }
 
         if ($action === 'qr' && $method === 'GET') {
             $out = ['state' => $state, 'qr' => null, 'pairing_code' => null, 'count' => 0];
@@ -484,6 +484,9 @@ function adminRoutes(array $seg, string $method, array $in, array $me, bool $isA
     if ($kind === 'audit' && $method === 'GET') {
         Http::json(['items' => Db::all('SELECT a.id, a.action, a.entity, a.entity_id, a.details, a.ip, a.created_at, o.name AS operator FROM audit_log a LEFT JOIN operators o ON o.id = a.operator_id ORDER BY a.id DESC LIMIT 100')]);
     }
+    if ($kind === 'health' && $method === 'GET') {
+        Http::json(\Chat\Services\WhatsAppHealth::get(!empty($_GET['refresh'])));
+    }
     if ($kind === 'errors' && $method === 'GET') {
         Http::json(['items' => Db::all('SELECT id, source, message, created_at FROM error_log ORDER BY id DESC LIMIT 100'),
             'webhooks_failed' => (int) Db::val("SELECT COUNT(*) FROM webhook_events WHERE status = 'failed'")]);
@@ -515,7 +518,8 @@ function aiRoutes(array $seg, string $method, array $in, array $me, bool $isAdmi
         Http::json([
             'settings' => ['enabled' => $s['ai_enabled'] === '1', 'company' => $s['ai_company'], 'instructions' => $s['ai_instructions'], 'reasoning' => $s['ai_reasoning'],
                 'dept_support' => $s['ai_dept_support'] !== '' ? (int) $s['ai_dept_support'] : null, 'dept_billing' => $s['ai_dept_billing'] !== '' ? (int) $s['ai_dept_billing'] : null,
-                'dept_sales' => $s['ai_dept_sales'] !== '' ? (int) $s['ai_dept_sales'] : null],
+                'dept_sales' => $s['ai_dept_sales'] !== '' ? (int) $s['ai_dept_sales'] : null,
+                'human' => $s['ai_human'] !== '0', 'human_typos' => $s['ai_human_typos'] !== '0'],
             'hours' => \Chat\Services\Ai\BusinessHours::config(),
             'hours_open_now' => \Chat\Services\Ai\BusinessHours::isOpen(),
             'hours_closed_preview' => \Chat\Services\Ai\BusinessHours::closedMessage(),

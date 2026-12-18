@@ -59,7 +59,12 @@ final class LlmClient
             'max_completion_tokens' => $opts['max_tokens'] ?? 1500,
         ];
         if (!empty($opts['reasoning_effort'])) {
-            $body['reasoning_effort'] = $opts['reasoning_effort'];
+        $body['reasoning_effort'] = $opts['reasoning_effort'];
+        }
+
+        // Evita que el razonamiento interno del modelo aparezca en el mensaje al cliente.
+        if ($this->model === 'gpt-oss-120b') {
+            $body['reasoning_format'] = 'hidden';
         }
         if ($tools) {
             $body['tools'] = $tools;

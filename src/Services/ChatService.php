@@ -133,7 +133,7 @@ final class ChatService
         if ($existing) {
             // Ya estaba: solo reintentar la descarga si falto el archivo.
             if ($existing['direction'] === 'in' && $m['has_media'] && !$existing['media_path']) {
-                $this->downloadMedia((int) $existing['id'], $m['wa_id'], $m['type'], $m['mimetype'], $m['file_name']);
+                $this->downloadMedia((int) $existing['id'], $m['wa_id'], $m['type'], $m['mimetype'], $m['file_name'], $m['raw'] ?? null);
             }
             return;
         }
@@ -179,13 +179,13 @@ final class ChatService
         }
 
         if ($m['has_media']) {
-            $this->downloadMedia($msgId, $m['wa_id'], $m['type'], $m['mimetype'], $m['file_name']);
+            $this->downloadMedia($msgId, $m['wa_id'], $m['type'], $m['mimetype'], $m['file_name'], $m['raw'] ?? null);
         }
     }
 
-    private function downloadMedia(int $msgId, string $waId, string $type, ?string $mime, ?string $name): void
+    private function downloadMedia(int $msgId, string $waId, string $type, ?string $mime, ?string $name, ?array $raw = null): void
     {
-        $f = $this->wa()->getMediaBase64($waId);
+        $f = $this->wa()->getMediaBase64($waId, $raw);
         $bin = base64_decode($f['base64'], true);
         if ($bin === false || $bin === '') {
             throw new \RuntimeException('Archivo recibido invalido (base64).');
@@ -370,13 +370,13 @@ final class ChatService
     }
 
     /** Envia un texto de la IA (sin operador). Si la IA derivo, la conversacion queda como no leida para el equipo. */
-    public function sendAiText(int $convId, string $text): array
+    public function sendAiText(int $convId, string $text, int $typingMs = 0): array
     {
         $conv = $this->conversationOrFail($convId);
         $text = mb_substr(trim($text), 0, 4000);
         $msgId = Db::insert("INSERT INTO messages (conversation_id, direction, type, body, status, is_ai) VALUES (?, 'out', 'text', ?, 'pending', 1)", [$convId, $text]);
         $contact = Db::one('SELECT phone FROM contacts WHERE id = ?', [$conv['contact_id']]);
-        $this->deliver($msgId, (string) $contact['phone'], null);
+        $this->deliver($msgId, (string) $contact['phone'], null, $typingMs);
         Episodes::track($convId, 'ai');
         Db::exec(
             "UPDATE conversations SET last_message_preview = ?, last_direction = 'out', last_message_at = ?,
@@ -401,12 +401,12 @@ final class ChatService
     }
 
     /** Envia por Evolution y actualiza el estado. NO reintenta solo: un timeout podria duplicar el mensaje. */
-    private function deliver(int $msgId, string $phone, ?array $quoted): void
+    private function deliver(int $msgId, string $phone, ?array $quoted, int $typingMs = 0): void
     {
         $m = Db::one('SELECT * FROM messages WHERE id = ?', [$msgId]);
         try {
             if ($m['type'] === 'text') {
-                $resp = $this->wa()->sendText($phone, (string) $m['body'], $quoted);
+                $resp = $this->wa()->sendText($phone, (string) $m['body'], $quoted, $typingMs);
             } else {
                 $b64 = base64_encode(MediaStore::read((string) $m['media_path']));
                 $resp = $m['type'] === 'audio'
@@ -418,7 +418,27 @@ final class ChatService
         } catch (\Throwable $e) {
             Db::exec("UPDATE messages SET status = 'failed', error = ? WHERE id = ?", [mb_substr($e->getMessage(), 0, 490), $msgId]);
             Log::error('send', $e->getMessage(), ['message_id' => $msgId]);
+            WhatsAppGuard::onSendError($e->getMessage());
         }
+    }
+
+    /**
+     * Reenvio automatico de un mensaje que fallo por una caida de la conexion (lo usa WhatsAppGuard).
+     * Sin operador: no cambia la asignacion ni pausa la IA. Devuelve true si salio.
+     */
+    public function resendFailed(int $msgId): bool
+    {
+        $m = Db::one("SELECT m.id, c.contact_id FROM messages m JOIN conversations c ON c.id = m.conversation_id WHERE m.id = ? AND m.direction = 'out' AND m.status = 'failed'", [$msgId]);
+        if (!$m) {
+            return false;
+        }
+        // Se toma el mensaje (si otro proceso o un operador ya lo reintento, no se duplica).
+        if (Db::exec("UPDATE messages SET status = 'pending', error = NULL WHERE id = ? AND status = 'failed'", [$msgId]) === 0) {
+            return false;
+        }
+        $phone = (string) Db::val('SELECT phone FROM contacts WHERE id = ?', [$m['contact_id']]);
+        $this->deliver($msgId, $phone, null);
+        return Db::val('SELECT status FROM messages WHERE id = ?', [$msgId]) !== 'failed';
     }
 
     private function markSent(int $msgId, ?string $waId): void
@@ -523,6 +543,21 @@ final class ChatService
             $this->systemNote($convId, (int) $op['id'], $txt);
         }
         Log::audit((int) $op['id'], 'assign', 'conversation', $convId, 'to=' . ($targetId ?? 'null'));
+    }
+
+    /** Marca en WhatsApp como leidos los mensajes del cliente que todavia no se respondieron (modo humano de la IA). */
+    public function markWhatsAppRead(int $convId): void
+    {
+        try {
+            $phone = (string) Db::val('SELECT ct.phone FROM conversations c JOIN contacts ct ON ct.id = c.contact_id WHERE c.id = ?', [$convId]);
+            $lastOut = (int) Db::val("SELECT COALESCE(MAX(id), 0) FROM messages WHERE conversation_id = ? AND direction = 'out'", [$convId]);
+            $ids = array_column(Db::all("SELECT wa_message_id FROM messages WHERE conversation_id = ? AND direction = 'in' AND id > ? AND wa_message_id IS NOT NULL ORDER BY id DESC LIMIT 10", [$convId, $lastOut]), 'wa_message_id');
+            if ($phone !== '' && $ids) {
+                $this->wa()->markRead($phone, $ids);
+            }
+        } catch (\Throwable $e) {
+            // las tildes azules son cosmeticas: nunca frenan la respuesta
+        }
     }
 
     public function markRead(int $convId): void

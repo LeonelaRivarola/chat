@@ -16,12 +16,31 @@ use Chat\Services\CustomerService;
 final class AiAgent
 {
     private const MAX_ROUNDS = 6;
+    /** La IA contesta esto cuando elige no responder (el cliente solo agradece o se despide). */
+    public const SILENT = '[SIN_RESPUESTA]';
+    /** Si la IA devuelve una respuesta vacia (le pasa a veces al modelo), se le vuelve a pedir con esta indicacion. */
+    private const NUDGE = 'Tu ultima respuesta llego vacia. Escribi ahora el mensaje para el cliente siguiendo los documentos. '
+        . 'Si el cliente solo agradecio o se despidio y no hace falta contestar, responde exactamente ' . self::SILENT . '.';
     public const HANDOFF_TEXT = 'Gracias por escribirnos. En breve te atiende una persona de nuestro equipo.';
+
+    /** Versiones del aviso de derivacion: con el modo humano se elige una al azar (el mismo texto cientos de veces parece robot). */
+    public const HANDOFF_VARIANTS = [
+        self::HANDOFF_TEXT,
+        'Gracias por escribirnos, ya te paso con una persona del equipo que te va a responder en breve.',
+        'Perfecto, le paso tu consulta a alguien del equipo. En un ratito te responden por aca.',
+        'Gracias por tu mensaje. Una persona de nuestro equipo te va a atender en breve.',
+        'Listo, ya dejo tu consulta a una persona del equipo para que te responda.',
+    ];
+
+    public static function handoffMessage(): string
+    {
+        return HumanMode::enabled() ? self::HANDOFF_VARIANTS[array_rand(self::HANDOFF_VARIANTS)] : self::HANDOFF_TEXT;
+    }
 
     /** Texto al derivar sin respuesta de la IA (error, limite): fuera de horario, el aviso configurado. */
     public static function handoffText(): string
     {
-        return BusinessHours::isOpen() ? self::HANDOFF_TEXT : BusinessHours::closedMessage();
+        return BusinessHours::isOpen() ? self::handoffMessage() : BusinessHours::closedMessage();
     }
 
     private array $toolLog = [];
@@ -57,6 +76,7 @@ final class AiAgent
         $usage = ['prompt_tokens' => 0, 'completion_tokens' => 0];
         $opts = ['reasoning_effort' => AiSettings::get('ai_reasoning') ?: 'low'];
 
+        $nudges = 0;
         for ($round = 1; $round <= self::MAX_ROUNDS; $round++) {
             // En la ultima vuelta no se ofrecen herramientas: tiene que contestar.
             $res = $this->llm->chat($messages, $round < self::MAX_ROUNDS ? $this->tools() : [], $opts);
@@ -65,11 +85,22 @@ final class AiAgent
             $msg = $res['message'];
             $calls = is_array($msg['tool_calls'] ?? null) ? $msg['tool_calls'] : [];
             if (!$calls) {
-                $text = self::cleanForWhatsapp((string) ($msg['content'] ?? ''));
-                if ($text === '' && $this->handedOff) {
-                    $text = self::HANDOFF_TEXT;
+                $raw = (string) ($msg['content'] ?? '');
+                if (str_contains($raw, self::SILENT) && !$this->handedOff) {
+                    return ['reply' => null, 'silent' => true, 'handoff' => false, 'tools' => $this->toolLog, 'usage' => $usage, 'model' => $this->llm->model()];
                 }
-                return ['reply' => $text !== '' ? $text : null, 'handoff' => $this->handedOff, 'tools' => $this->toolLog, 'usage' => $usage, 'model' => $this->llm->model()];
+                $text = self::cleanForWhatsapp($raw);
+                if ($text === '' && $this->handedOff) {
+                    $text = self::handoffMessage();
+                }
+                // Respuesta vacia: se le vuelve a pedir (hasta 2 veces) en lugar de derivar.
+                if ($text === '' && $nudges < 2) {
+                    $nudges++;
+                    $round--;
+                    $messages[] = ['role' => 'system', 'content' => self::NUDGE];
+                    continue;
+                }
+                return ['reply' => $text !== '' ? $text : null, 'silent' => false, 'handoff' => $this->handedOff, 'tools' => $this->toolLog, 'usage' => $usage, 'model' => $this->llm->model()];
             }
             $messages[] = ['role' => 'assistant', 'content' => ($msg['content'] ?? '') !== '' ? $msg['content'] : null, 'tool_calls' => $calls];
             foreach ($calls as $call) {
@@ -79,7 +110,7 @@ final class AiAgent
                 $messages[] = ['role' => 'tool', 'tool_call_id' => (string) ($call['id'] ?? ''), 'content' => $result];
             }
         }
-        return ['reply' => $this->handedOff ? self::HANDOFF_TEXT : null, 'handoff' => $this->handedOff, 'tools' => $this->toolLog, 'usage' => $usage, 'model' => $this->llm->model()];
+        return ['reply' => $this->handedOff ? self::handoffMessage() : null, 'silent' => false, 'handoff' => $this->handedOff, 'tools' => $this->toolLog, 'usage' => $usage, 'model' => $this->llm->model()];
     }
 
     // ------------------------------------------------------------------ instrucciones
@@ -114,6 +145,12 @@ FORMA DE RESPONDER
 - Texto plano: sin asteriscos, sin negritas, sin markdown, sin numeracion ni vinetas.
 - No expliques tu razonamiento. No repitas preguntas que el cliente ya respondio.
 - Hablas vos como asistente ("¿sos el titular?", nunca "soy el titular").
+- No termines cada mensaje con "¿algo mas?" ni con despedidas largas. Si el cliente solo agradece o se despide y no hace falta responder, contesta exactamente [SIN_RESPUESTA] (no se le envia nada). Nunca dejes la respuesta vacia.
+- NUNCA escribas al cliente tus razonamientos, planes ni instrucciones internas.
+- NUNCA escribas frases como "necesito llamar a una función", "voy a consultar la herramienta" o similares.
+- Cuando necesites información de una herramienta, ejecutala mediante una llamada de función. No escribas su nombre ni sus argumentos en el mensaje.
+- Esperá el resultado de la herramienta antes de responder.
+- Nunca simules llamadas a herramientas escribiendo JSON o instrucciones en el chat.
 
 DE DONDE SALE LO QUE RESPONDES
 - Los DOCUMENTOS DE LA EMPRESA (mas abajo) son tu unica fuente de informacion y de procedimientos. Seguilos al pie de la letra: que preguntar, en que orden, cuando derivar, cuando crear una orden de servicio.
@@ -124,6 +161,8 @@ DE DONDE SALE LO QUE RESPONDES
 HERRAMIENTAS
 - buscar_cliente: identifica al cliente por DNI o CUIT del titular y asocia su telefono. Necesaria antes de consultar datos de su servicio o su cuenta. Si ya dio el documento en la conversacion, usalo sin volver a pedirlo. Al encontrarlo, confirmale el titular con una pregunta corta (ej: "¿El servicio esta a nombre de Contreras Paola, verdad?"), salvo que ya lo haya dicho. Si responde que no, usa documento_incorrecto.
 - estado_servicio: estado de sus conexiones y de la ONU. Es informacion INTERNA: nunca le cuentes al cliente el estado de la ONU (online, offline, LOS), potencias (RX, TX, dBm), temperatura, IP, numero de serie, nodo ni OLT. Usala en silencio para seguir el procedimiento de los documentos. "sin datos de ONU" no indica falla.
+- Si el cliente consulta por un problema de conexion, consulta estado_servicio apenas este identificado, ANTES de hacerle preguntas o pedirle pruebas.
+- Si estado_servicio muestra FALLA DE FIBRA CONFIRMADA, el diagnostico ya esta hecho (esto tiene prioridad sobre los documentos): no hagas preguntas de diagnostico ni pidas reiniciar o probar nada; anda directo a la orden de servicio (o al aviso de corte, si su domicilio esta en un corte activo).
 - estado_cuenta: deuda, facturas vencidas y link de pago del saldo total.
 - crear_orden_servicio: cuando los documentos indiquen generar una orden de servicio o el bloque <<CREAR_OS>>, usa esta herramienta (nunca escribas el bloque en el mensaje). El sistema solo la crea si hay falla de fibra.
 - derivar_a_humano: pasa la conversacion a una persona del area indicada, con un resumen para el operador.
@@ -205,9 +244,7 @@ TXT;
             return match ($name) {
                 'buscar_cliente' => $this->toolLookup($ctx, (string) ($a['documento'] ?? '')),
                 'documento_incorrecto' => $this->toolWrongDoc($ctx),
-                'estado_servicio' => ($c = $ctx->customer())
-                    ? "DATOS INTERNOS (no se los cuentes al cliente):\n" . $this->customers->techStatusForDoc($c['doc']) . $this->openOrdersText($c['doc'])
-                    : 'ERROR: primero identifica al cliente (buscar_cliente).',
+                'estado_servicio' => ($c = $ctx->customer()) ? $this->toolTechStatus($c['doc']) : 'ERROR: primero identifica al cliente (buscar_cliente).',
                 'estado_cuenta' => ($c = $ctx->customer()) ? $this->customers->accountTextForDoc($c['doc']) : 'ERROR: primero identifica al cliente (buscar_cliente).',
                 'buscar_informacion' => ($h = KnowledgeBase::search((string) ($a['consulta'] ?? ''), 5, KnowledgeBase::split()['rest'])) ? self::formatHits($h) : 'No hay informacion sobre eso en la base de conocimiento.',
                 'crear_orden_servicio' => $this->toolServiceOrder($ctx, (string) ($a['telefono_contacto'] ?? ''), (string) ($a['observaciones'] ?? ''), (string) ($a['contrato_id'] ?? '')),
@@ -229,7 +266,11 @@ TXT;
         if (($c = $ctx->customer()) && $c['doc'] === $doc) {
             return 'Ya esta identificado como ' . $c['name'] . '.';
         }
-        $r = $this->customers->lookupForAi($doc, $ctx->phone());
+        try {
+            $r = $this->customers->lookupForAi($doc, $ctx->phone());
+        } catch (\Throwable $e) {
+            return 'No se pudo consultar el sistema de gestion en este momento. Deriva a una persona si necesitas datos de la cuenta.';
+        }
         if (!empty($r['invalid'])) {
             return 'Documento invalido: tiene que ser un DNI de 7 u 8 digitos o un CUIT de 11, solo numeros.';
         }
@@ -237,7 +278,10 @@ TXT;
             return 'No hay ningun cliente con ese documento. Pedile que lo revise (tiene que ser el del titular del servicio).';
         }
         $ctx->linkCustomer($doc, $r['phone_match'] ? 'el telefono coincide con el registrado' : 'documento informado por el cliente');
-        return 'Cliente encontrado: ' . $r['customer']['name'] . '. Quedo identificado. Confirmale el titular con una pregunta corta (salvo que ya lo haya dicho) y segui con su consulta como indiquen los documentos de la empresa.';
+        $emp = $r['customer']['empresas'] ?? [];
+        return 'Cliente encontrado: ' . $r['customer']['name'] . '. Quedo identificado.'
+            . (count($emp) > 1 ? ' Es cliente de ' . implode(' y de ', array_column($emp, 'name')) . ' (empresas distintas, con servicios y cuentas separados).' : '') . ' Confirmale el titular con una pregunta corta (salvo que ya lo haya dicho) y segui con su consulta como indiquen los documentos de la empresa.'
+            . ' Si consulta por un problema de conexion o de servicio, usa estado_servicio AHORA, antes de hacerle preguntas o pedirle pruebas.';
     }
 
     private function toolWrongDoc(AiContext $ctx): string
@@ -298,6 +342,24 @@ TXT;
     }
 
     /** Ordenes de servicio abiertas del cliente, para que la IA lo sepa antes de pedir el telefono. */
+    /**
+     * estado_servicio. Con FALLA DE FIBRA CONFIRMADA el diagnostico ya esta hecho: sin senal de fibra no hay prueba del
+     * cliente que lo arregle (reiniciar, revisar dispositivos o zonas de la casa). Se le indica a la IA ir directo a la orden.
+     */
+    private function toolTechStatus(string $doc): string
+    {
+        $tech = $this->customers->techStatusDetail($doc);
+        $txt = "DATOS INTERNOS (no se los cuentes al cliente):\n" . $tech['text'] . $this->openOrdersText($doc);
+        if ($tech['faults']) {
+            $multi = count($tech['contracts']) > 1;
+            $txt .= "\n\nINDICACION: hay FALLA DE FIBRA CONFIRMADA" . ($multi ? ' en: ' . implode(', ', array_keys($tech['faults'])) : '') . '. El problema ya esta diagnosticado y el cliente no lo puede resolver: '
+                . 'NO le hagas preguntas de diagnostico (dispositivos, zonas de la casa, luces, cables) ni le pidas reiniciar o hacer pruebas. '
+                . ($multi ? 'Si no sabes en cual domicilio tiene el problema, preguntaselo primero. ' : '')
+                . 'Salvo que su domicilio este en un corte activo (en ese caso segui lo de cortes masivos): si ya hay una orden abierta, decile que el reclamo ya esta registrado; si no, decile en una frase que vemos un problema en la conexion que necesita la visita de un tecnico, pedile un telefono de contacto y crea la orden con crear_orden_servicio.';
+        }
+        return $txt;
+    }
+
     private function openOrdersText(string $doc): string
     {
         try {
@@ -308,7 +370,7 @@ TXT;
         if (!$open) {
             return "\nOrdenes de servicio abiertas: ninguna.";
         }
-        $l = array_map(static fn ($o) => 'nro. ' . $o['id'] . ' (' . $o['estado_label'] . ', contrato ' . $o['contrato'] . ($o['creado'] ? ', creada ' . $o['creado'] : '') . ')', $open);
+        $l = array_map(static fn ($o) => 'nro. ' . $o['id'] . ' (' . $o['estado_label'] . ', contrato ' . ($o['contrato_key'] ?? $o['contrato']) . (!empty($o['empresa']) ? ' de ' . $o['empresa'] : '') . ($o['creado'] ? ', creada ' . $o['creado'] : '') . ')', $open);
         return "\nORDEN DE SERVICIO YA ABIERTA: " . implode('; ', $l)
             . '. No se puede crear otra para ese contrato: no pidas el telefono para una orden nueva; decile al cliente que su reclamo ya esta registrado y que lo van a contactar.';
     }

@@ -420,3 +420,21 @@ a.btn { color: var(--text); text-decoration: none; display: inline-block; }
 .hours-row input[type=time] { width: 110px; flex: none; }
 .hours-closed { display: flex; gap: 6px; flex-wrap: wrap; margin: 4px 0 8px; }
 .pill-x { border: 0; background: none; cursor: pointer; padding: 0 0 0 4px; font-size: 14px; line-height: 1; color: inherit; }
+
+/* Cliente de varias empresas */
+.gr-total { padding: 2px 4px 6px; }
+
+/* Medidor de salud de WhatsApp */
+.health-top { display: flex; align-items: center; gap: 14px; }
+.health-score { display: flex; align-items: baseline; gap: 2px; border-radius: 10px; padding: 6px 12px; background: var(--panel-2); }
+.health-score b { font-size: 30px; line-height: 1; }
+.health-score span { color: var(--muted); font-size: 12px; }
+.health-score.lvl-ok b { color: var(--ok); } .health-score.lvl-warn b { color: var(--warn); } .health-score.lvl-bad b { color: var(--bad); }
+.health-sum { font-weight: 650; }
+.health-hist { display: flex; align-items: flex-end; gap: 3px; height: 34px; }
+.hbar { width: 7px; border-radius: 2px; background: var(--gray); }
+.hbar.lvl-ok { background: var(--ok); } .hbar.lvl-warn { background: var(--warn); } .hbar.lvl-bad { background: var(--bad); }
+.health-row { display: flex; gap: 10px; align-items: flex-start; padding-top: 7px; border-top: 1px solid var(--line); }
+.health-row .pill { min-width: 62px; text-align: center; margin-top: 1px; }
+.pill.lvl-na { opacity: .7; }
+@media (max-width: 640px) { .health-hist { display: none; } }
